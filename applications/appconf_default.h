@@ -165,10 +165,10 @@
 #define APPCONF_ADC_VOLTAGE_CENTER			2.0
 #endif
 #ifndef APPCONF_ADC_VOLTAGE2_START
-#define APPCONF_ADC_VOLTAGE2_START			1.6
+#define APPCONF_ADC_VOLTAGE2_START			2.5  // Thun idle voltage (no torque)
 #endif
 #ifndef APPCONF_ADC_VOLTAGE2_END
-#define APPCONF_ADC_VOLTAGE2_END			3.0
+#define APPCONF_ADC_VOLTAGE2_END				0.5  // Thun max-torque voltage
 #endif
 #ifndef APPCONF_ADC_USE_FILTER
 #define APPCONF_ADC_USE_FILTER				true

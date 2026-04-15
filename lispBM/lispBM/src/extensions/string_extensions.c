@@ -1,7 +1,7 @@
 /*
-    Copyright 2022, 2023, 2024 Joel Svensson        svenssonjoel@yahoo.se
-    Copyright 2022, 2023       Benjamin Vedder
-    Copyright             2024 Rasmus Söderhielm    rasmus.soderhielm@gmail.com
+    Copyright 2022, 2023 - 2025 Joel Svensson        svenssonjoel@yahoo.se
+    Copyright 2022, 2023        Benjamin Vedder
+    Copyright              2024 Rasmus Söderhielm    rasmus.soderhielm@gmail.com
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -27,6 +27,13 @@
 
 #include <ctype.h>
 
+#ifdef LBM_OPT_STRING_EXTENSIONS_SIZE
+#pragma GCC optimize ("-Os")
+#endif
+#ifdef LBM_OPT_STRING_EXTENSIONS_SIZE_AGGRESSIVE
+#pragma GCC optimize ("-Oz")
+#endif
+
 #ifndef MIN
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #endif
@@ -50,8 +57,8 @@ static size_t strlen_max(const char *s, size_t maxlen) {
 
 static bool dec_str_size(lbm_value v, char **data, size_t *size) {
   bool result = false;
-  if (lbm_is_array_r(v)) {
-      lbm_array_header_t *array = (lbm_array_header_t*) lbm_car(v);
+  lbm_array_header_t *array = lbm_dec_array_r(v);
+  if (array) {
       *data = (char*)array->data;
       *size = array->size;
       result = true;
@@ -80,7 +87,7 @@ static lbm_value ext_str_from_n(lbm_value *args, lbm_uint argn) {
   char buffer[100];
   size_t len = 0;
 
-  switch (lbm_type_of(args[0])) {
+  switch (lbm_type_of_functional(args[0])) {
   case LBM_TYPE_DOUBLE: /* fall through */
   case LBM_TYPE_FLOAT:
     if (!format) {
@@ -114,7 +121,7 @@ static lbm_value ext_str_from_n(lbm_value *args, lbm_uint argn) {
 static lbm_value ext_str_join(lbm_value *args, lbm_uint argn) {
   // This function does not check that the string arguments contain any
   // terminating null bytes.
-  
+
   if (argn != 1 && argn != 2) {
     lbm_set_error_reason((char *)lbm_error_str_num_args);
     return ENC_SYM_EERROR;
@@ -140,7 +147,7 @@ static lbm_value ext_str_join(lbm_value *args, lbm_uint argn) {
       return ENC_SYM_TERROR;
     }
   }
-  
+
   const char *delim = "";
   if (argn >= 2) {
     delim = lbm_dec_str(args[1]);
@@ -155,7 +162,7 @@ static lbm_value ext_str_join(lbm_value *args, lbm_uint argn) {
   if (str_count > 0) {
     str_len += (str_count - 1) * delim_len;
   }
-  
+
   lbm_value result;
   if (!lbm_create_array(&result, str_len + 1)) {
     return ENC_SYM_MERROR;
@@ -263,10 +270,20 @@ static lbm_value ext_str_part(lbm_value *args, lbm_uint argn) {
   }
 }
 
+static bool char_in(char c, char *delim, unsigned int max_ix) {
+  char *d = delim;
+  unsigned int i = 0;
+  while (i < max_ix && *d != '\0' ) {
+    if (c == *d) return true;
+    d++; i++;
+  }
+  return false;
+}
+
 static lbm_value ext_str_split(lbm_value *args, lbm_uint argn) {
   if (argn != 2) {
     lbm_set_error_reason((char*)lbm_error_str_num_args);
-    return ENC_SYM_EERROR;
+    return ENC_SYM_TERROR;
   }
 
   size_t str_arr_size = 0;
@@ -275,57 +292,70 @@ static lbm_value ext_str_split(lbm_value *args, lbm_uint argn) {
     return ENC_SYM_TERROR;
   }
 
-  char *split = lbm_dec_str(args[1]);
-  int step = 0;
-  if (!split) {
-    if (lbm_is_number(args[1])) {
-      step = MAX(lbm_dec_as_i32(args[1]), 1);
-      lbm_value res = ENC_SYM_NIL;
-      int len = (int)strlen_max(str, str_arr_size);
-      for (int i = len / step;i >= 0;i--) {
-        int ind_now = i * step;
-        if (ind_now >= len) {
-          continue;
-        }
+  char *delim = NULL;
+  size_t delim_arr_size = 0;
 
-        int step_now = step;
-        while ((ind_now + step_now) > len) {
-          step_now--;
-        }
-
-        lbm_value tok;
-        if (lbm_create_array(&tok, (lbm_uint)step_now + 1)) {
-          lbm_array_header_t *arr = (lbm_array_header_t*)lbm_car(tok);
-          memcpy(arr->data, str + ind_now, (unsigned int)step_now);
-          ((char*)(arr->data))[step_now] = '\0';
-          res = lbm_cons(tok, res);
-        } else {
-          return ENC_SYM_MERROR;
-        }
+  if (lbm_is_number(args[1])) {
+    int step = MAX(lbm_dec_as_i32(args[1]), 1);
+    lbm_value res = ENC_SYM_NIL;
+    int len = (int)strlen_max(str, str_arr_size);
+    for (int i = len / step;i >= 0;i--) {
+      int ind_now = i * step;
+      if (ind_now >= len) {
+        continue;
       }
-      return res;
-    } else {
-      return ENC_SYM_TERROR;
-    }
-  } else {
-     lbm_value res = ENC_SYM_NIL;
-    const char *s = str;
-    while (*(s += strspn(s, split)) != '\0') {
-      size_t len = strcspn(s, split);
 
+      int step_now = step;
+      while ((ind_now + step_now) > len) {
+        step_now--;
+      }
+
+      lbm_value tok;
+      if (lbm_create_array(&tok, (lbm_uint)step_now + 1)) {
+        lbm_array_header_t *arr = (lbm_array_header_t*)lbm_car(tok);
+        memcpy(arr->data, str + ind_now, (unsigned int)step_now);
+        ((char*)(arr->data))[step_now] = '\0';
+        res = lbm_cons(tok, res);
+      } else {
+        return ENC_SYM_MERROR;
+      }
+    }
+    return res;
+  } else if (dec_str_size(args[1], &delim, &delim_arr_size)) {
+    lbm_value res = ENC_SYM_NIL;
+
+    unsigned int i_start = 0;
+    unsigned int i_end = 0;
+
+    // Abort when larger that array size. Protection against abuse
+    // with byte-arrays.
+    while (i_end < str_arr_size) {
+
+      while (str[i_end] != '\0' && !char_in(str[i_end], delim, delim_arr_size)) {
+        i_end ++;
+      }
+
+      unsigned int len = i_end - i_start;
+      char *s = &str[i_start];
       lbm_value tok;
       if (lbm_create_array(&tok, len + 1)) {
         lbm_array_header_t *arr = (lbm_array_header_t*)lbm_car(tok);
         memcpy(arr->data, s, len);
         ((char*)(arr->data))[len] = '\0';
         res = lbm_cons(tok, res);
+        if (res == ENC_SYM_MERROR) return res;
       } else {
         return ENC_SYM_MERROR;
       }
-      s += len;
+
+      if (str[i_end] == '\0') break;
+      i_start = i_end + 1;
+      i_end = i_end + 1;
+
     }
     return lbm_list_destructive_reverse(res);
   }
+  return ENC_SYM_TERROR;
 }
 
 // Todo: Clean this up for 64bit
@@ -361,7 +391,7 @@ static lbm_value ext_str_replace(lbm_value *args, lbm_uint argn) {
   char *tmp;    // varies
   size_t len_rep;  // length of rep (the string to remove)
   size_t len_with; // length of with (the string to replace rep with)
-  size_t len_front; // distance between rep and end of last rep
+  //size_t len_front; // distance between rep and end of last rep
   int count;    // number of replacements
 
   len_rep = strlen_max(rep, rep_arr_size);
@@ -393,7 +423,7 @@ static lbm_value ext_str_replace(lbm_value *args, lbm_uint argn) {
   //    orig points to the remainder of orig after "end of rep"
   while (count--) {
     ins = strstr(orig, rep);
-    len_front = (size_t)ins - (size_t)orig;
+    size_t len_front = (size_t)ins - (size_t)orig;
     tmp = strncpy(tmp, orig, len_front) + len_front;
     tmp = strncpy(tmp, with, len_with) + len_with;
     orig += len_front + len_rep; // move to next "end of rep"
@@ -421,9 +451,9 @@ static lbm_value change_case(lbm_value *args, lbm_uint argn, bool to_upper) {
     lbm_array_header_t *arr = (lbm_array_header_t*)lbm_car(lbm_res);
     for (unsigned int i = 0;i < len;i++) {
       if (to_upper) {
-	((char*)(arr->data))[i] = (char)toupper(orig[i]);
+        ((char*)(arr->data))[i] = (char)toupper(orig[i]);
       } else {
-	((char*)(arr->data))[i] = (char)tolower(orig[i]);
+        ((char*)(arr->data))[i] = (char)tolower(orig[i]);
       }
     }
     ((char*)(arr->data))[len] = '\0';
@@ -602,136 +632,134 @@ static lbm_value ext_str_find(lbm_value *args, lbm_uint argn) {
     lbm_set_error_reason((char *)lbm_error_str_num_args);
     return ENC_SYM_EERROR;
   }
-  if (!lbm_is_array_r(args[0])) {
-    lbm_set_error_suspect(args[0]);
-    lbm_set_error_reason((char *)lbm_error_str_incorrect_arg);
-    return ENC_SYM_TERROR;
-  }
+  lbm_array_header_t *str_header = lbm_dec_array_r(args[0]);
+  if (str_header) {
+    const char *str   = (const char *)str_header->data;
+    lbm_int str_size = (lbm_int)str_header->size;
 
-  lbm_array_header_t *str_header = (lbm_array_header_t *)lbm_car(args[0]);
-  const char *str   = (const char *)str_header->data;
-  lbm_int str_size = (lbm_int)str_header->size;
-
-  // Guaranteed to be list containing strings.
-  lbm_value substrings;
-  lbm_int min_substr_len = LBM_INT_MAX;
-  if (lbm_is_array_r(args[1])) {
-    substrings = lbm_cons(args[1], ENC_SYM_NIL);
-    if (substrings == ENC_SYM_MERROR) {
-      return ENC_SYM_MERROR;
-    }
-    lbm_array_header_t *header = (lbm_array_header_t *)lbm_car(args[1]);
-
-    lbm_int len = (lbm_int)header->size - 1;
-    if (len < 0) {
-      // substr is zero length array
-      return lbm_enc_i(-1);
-    }
-    min_substr_len = len;
-  } else if (lbm_is_list(args[1])) {
-    for (lbm_value current = args[1]; lbm_is_cons(current); current = lbm_cdr(current)) {
-      lbm_value car_val = lbm_car(current);
-      if (!lbm_is_array_r(car_val)) {
-        lbm_set_error_suspect(args[1]);
-        lbm_set_error_reason((char *)lbm_error_str_incorrect_arg);
-        return ENC_SYM_TERROR;
+    // Guaranteed to be list containing strings.
+    lbm_value substrings;
+    lbm_int min_substr_len = LBM_INT_MAX;
+    if (lbm_is_array_r(args[1])) {
+      substrings = lbm_cons(args[1], ENC_SYM_NIL);
+      if (substrings == ENC_SYM_MERROR) {
+        return ENC_SYM_MERROR;
       }
-
-      lbm_array_header_t *header = (lbm_array_header_t *)lbm_car(car_val);
+      lbm_array_header_t *header = (lbm_array_header_t *)lbm_car(args[1]);
 
       lbm_int len = (lbm_int)header->size - 1;
       if (len < 0) {
         // substr is zero length array
-        continue;
+        return lbm_enc_i(-1);
       }
-      if (len < min_substr_len) {
-        min_substr_len = len;
+      min_substr_len = len;
+    } else if (lbm_is_list(args[1])) {
+      for (lbm_value current = args[1]; lbm_is_cons(current); current = lbm_cdr(current)) {
+        lbm_value car_val = lbm_car(current);
+        lbm_array_header_t *header = lbm_dec_array_r(car_val);
+        if (header) {
+          lbm_int len = (lbm_int)header->size - 1;
+          if (len < 0) {
+            // substr is zero length array
+            continue;
+          }
+          if (len < min_substr_len) {
+            min_substr_len = len;
+          }
+        } else {
+          lbm_set_error_suspect(args[1]);
+          lbm_set_error_reason((char *)lbm_error_str_incorrect_arg);
+          return ENC_SYM_TERROR;
+        }
+      }
+      substrings = args[1];
+    } else {
+      lbm_set_error_suspect(args[1]);
+      lbm_set_error_reason((char *)lbm_error_str_incorrect_arg);
+      return ENC_SYM_TERROR;
+    }
+
+    bool to_right    = true;
+    bool case_sensitive = true;
+
+    int nums[2] = {0, 0};
+    bool nums_set[2] = {false, false};
+    int num_ix = 0;
+
+
+    for (int i = 0; i < (int)argn; i ++ ) {
+      if (lbm_is_number(args[i]) && num_ix < 2) {
+        nums_set[num_ix] = true;
+        nums[num_ix++] = lbm_dec_as_int(args[i]);
+      }
+      if (lbm_is_symbol(args[i])) {
+        lbm_uint symbol = lbm_dec_sym(args[i]);
+        if (symbol == sym_left) {
+          to_right = false;
+        } else if (symbol == sym_case_insensitive) {
+          case_sensitive = false;
+        }
       }
     }
-    substrings = args[1];
+
+    uint32_t occurrence = 0;
+    lbm_int start = to_right ? 0 : str_size - min_substr_len;
+    if (nums_set[0]) {
+      start = nums[0];
+    }
+    if (nums_set[1]) {
+      occurrence = (uint32_t)nums[1];
+    }
+
+    if (start < 0) {
+      // start: -1 starts the search at the character index before the final null
+      // byte index.
+      start = str_size - 1 + start;
+    }
+
+    if (!to_right && (start > str_size - min_substr_len)) {
+      start = str_size - min_substr_len;
+    }
+    else if (to_right && (start < 0)) {
+      start = 0;
+    }
+
+    lbm_int dir = to_right ? 1 : -1;
+    for (lbm_int i = start; to_right ? (i <= str_size - min_substr_len) : (i >= 0); i += dir) {
+      for (lbm_value current = substrings; lbm_is_cons(current); current = lbm_cdr(current)) {
+        lbm_array_header_t *header = (lbm_array_header_t *)lbm_car(lbm_car(current));
+        lbm_int substr_len         = (lbm_int)header->size - 1;
+        const char *substr         = (const char *)header->data;
+
+        if (
+            i > str_size - substr_len // substr length runs over str end.
+            || substr_len < 0 // empty substr substr was zero bytes in size
+            ) {
+          continue;
+        }
+
+        if ((case_sensitive && memcmp(&str[i], substr, (size_t)substr_len) == 0) ||
+            (!case_sensitive && ci_strncmp(&str[i], substr, (int)substr_len))) {
+          if (occurrence == 0) {
+            return lbm_enc_i(i);
+          }
+          occurrence -= 1;
+        }
+      }
+    }
+    return lbm_enc_i(-1);
   } else {
-    lbm_set_error_suspect(args[1]);
+    lbm_set_error_suspect(args[0]);
     lbm_set_error_reason((char *)lbm_error_str_incorrect_arg);
     return ENC_SYM_TERROR;
   }
-
-  bool to_right    = true;
-  bool case_sensitive = true;
-
-  int nums[2] = {0, 0};
-  bool nums_set[2] = {false, false};
-  int num_ix = 0;
-  
-  
-  for (int i = 0; i < (int)argn; i ++ ) {
-    if (lbm_is_number(args[i]) && num_ix < 2) {
-      nums_set[num_ix] = true;
-      nums[num_ix++] = lbm_dec_as_int(args[i]);
-    }
-    if (lbm_is_symbol(args[i])) {
-      lbm_uint symbol = lbm_dec_sym(args[i]);
-      if (symbol == sym_left) {
-	to_right = false;
-      } else if (symbol == sym_case_insensitive) {
-	case_sensitive = false;
-      }
-    }
-  }
-  
-  uint32_t occurrence = 0;
-  lbm_int start = to_right ? 0 : str_size - min_substr_len;
-  if (nums_set[0]) { 
-    start = nums[0];
-  }
-  if (nums_set[1]) {
-    occurrence = (uint32_t)nums[1];
-  }
-
-  if (start < 0) {
-    // start: -1 starts the search at the character index before the final null
-    // byte index.
-    start = str_size - 1 + start;
-  }
-
-  if (!to_right && (start > str_size - min_substr_len)) {
-    start = str_size - min_substr_len;
-  }
-  else if (to_right && (start < 0)) {
-    start = 0;
-  }
-
-  lbm_int dir = to_right ? 1 : -1;
-  for (lbm_int i = start; to_right ? (i <= str_size - min_substr_len) : (i >= 0); i += dir) {
-    for (lbm_value current = substrings; lbm_is_cons(current); current = lbm_cdr(current)) {
-      lbm_array_header_t *header = (lbm_array_header_t *)lbm_car(lbm_car(current));
-      lbm_int substr_len         = (lbm_int)header->size - 1;
-      const char *substr         = (const char *)header->data;
-
-      if (
-        i > str_size - substr_len // substr length runs over str end.
-        || substr_len < 0 // empty substr substr was zero bytes in size
-      ) {
-        continue;
-      }
-
-      if ((case_sensitive && memcmp(&str[i], substr, (size_t)substr_len) == 0) ||
-	  (!case_sensitive && ci_strncmp(&str[i], substr, (int)substr_len))) {
-        if (occurrence == 0) {
-          return lbm_enc_i(i);
-        }
-        occurrence -= 1;
-      }
-    }
-  }
-
-  return lbm_enc_i(-1);
 }
 
 void lbm_string_extensions_init(void) {
-  
+
   lbm_add_symbol_const("left", &sym_left);
   lbm_add_symbol_const("nocase", &sym_case_insensitive);
-  
+
   lbm_add_extension("str-from-n", ext_str_from_n);
   lbm_add_extension("str-join", ext_str_join);
   lbm_add_extension("str-to-i", ext_str_to_i);

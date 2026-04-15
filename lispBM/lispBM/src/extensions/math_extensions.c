@@ -1,6 +1,6 @@
 /*
-    Copyright 2022, 2023 Joel Svensson        svenssonjoel@yahoo.se
-    Copyright 2022, 2023 Benjamin Vedder
+    Copyright 2022, 2023, 2025 Joel Svensson        svenssonjoel@yahoo.se
+    Copyright 2022, 2023       Benjamin Vedder
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -20,6 +20,14 @@
 #include "lbm_utils.h"
 
 #include <math.h>
+
+#ifdef LBM_OPT_MATH_EXTENSIONS_SIZE
+#pragma GCC optimize ("-Os")
+#endif
+#ifdef LBM_OPT_MATH_EXTENSIONS_SIZE_AGGRESSIVE
+#pragma GCC optimize ("-Oz")
+#endif
+
 
 #ifdef __STRICT_ANSI__
 #define isnanf isnan
@@ -137,7 +145,7 @@ static lbm_value ext_is_nan(lbm_value *args, lbm_uint argn) {
   if (argn == 1) {
     res = ENC_SYM_TERROR;
     if (lbm_is_number(args[0])) {
-      lbm_uint t = lbm_type_of(args[0]);
+      lbm_uint t = lbm_type_of_functional(args[0]);
       switch(t) {
       case LBM_TYPE_DOUBLE:
         if (isnan(lbm_dec_double(args[0]))) {
@@ -167,7 +175,7 @@ static lbm_value ext_is_inf(lbm_value *args, lbm_uint argn) {
   if (argn == 1) {
     res = ENC_SYM_TERROR;
     if (lbm_is_number(args[0])) {
-      lbm_uint t = lbm_type_of(args[0]);
+      lbm_uint t = lbm_type_of_functional(args[0]);
       switch(t) {
       case LBM_TYPE_DOUBLE:
         if (isinf(lbm_dec_double(args[0]))) {

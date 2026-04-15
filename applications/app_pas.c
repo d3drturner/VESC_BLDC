@@ -61,9 +61,9 @@ static volatile bool stop_now = true;
 static volatile bool is_running = false;
 static volatile float torque_ratio = 0.0;
 static volatile float riders_effort = 0.0;
-static float torque_cumulated=0;
-float timestamp = 0;
-float period = 0;
+static float torque_cumulated = 0;
+static float timestamp = 0;
+static float period = 0;
 
 /**
  * Configure and initialize PAS application
@@ -78,6 +78,11 @@ void app_pas_configure(pas_config *conf) {
 
 	// a period longer than this should immediately reduce power to zero
 	max_pulse_period = 1.0 / ((config.pedal_rpm_start / 60.0) * config.magnets) * 1.2;
+	// Hard cap: never wait longer than 0.5s to declare pedals stopped.
+	// This prevents dangerous "run-on" when stopping at moderate speeds.
+	if (max_pulse_period > 0.5f) {
+		max_pulse_period = 0.5f;
+	}
 
 	// if pedal spins at x3 the end rpm, assume its beyond limits
 	min_pedal_period = 1.0 / ((config.pedal_rpm_end * 3.0 / 60.0));
@@ -137,85 +142,102 @@ void pas_event_handler(void) {
 	uint8_t PAS1_level = 0;
 
 
-	switch (config.sensor_type) {
+	if (config.sensor_type == PAS_SENSOR_TYPE_QUADRATURE) {
 #ifdef HW_HAS_QUADRATURE
-	const int8_t QEM[] = {0,-1,1,2,1,0,2,-1,-1,2,0,1,2,1,-1,0}; // Quadrature Encoder Matrix
-	int8_t direction_qem;
-	uint8_t new_state;
-	static float inactivity_time = 0;
-	static float period_filtered = 0;
-	static int32_t correct_direction_counter = 0;
-	uint8_t PAS2_level = 0;
+		{
+			const int8_t QEM[] = {0,-1,1,2,1,0,2,-1,-1,2,0,1,2,1,-1,0}; // Quadrature Encoder Matrix
+			int8_t direction_qem;
+			uint8_t new_state;
+			static float inactivity_time = 0;
+			static float period_filtered = 0;
+			static int32_t correct_direction_counter = 0;
+			static uint8_t pas2_ever_seen = 0; // set once PAS2 goes high; suppresses single-channel fallback
+			uint8_t PAS2_level = 0;
 
-	case PAS_SENSOR_TYPE_QUADRATURE:
+			PAS1_level = palReadPad(HW_PAS1_PORT, HW_PAS1_PIN);
+			PAS2_level = palReadPad(HW_PAS2_PORT, HW_PAS2_PIN);
+			// FORCE PAS2=0 for hardware workaround (avoid noise-triggered fallback kill)
+			PAS2_level = 0; 
+			if (PAS2_level) { pas2_ever_seen = 1; }
 
-		PAS1_level = palReadPad(HW_PAS1_PORT, HW_PAS1_PIN);
-		PAS2_level = palReadPad(HW_PAS2_PORT, HW_PAS2_PIN);
+			new_state = PAS2_level * 2 + PAS1_level;
+			direction_qem = (float) QEM[old_state * 4 + new_state];
 
-		new_state = PAS2_level * 2 + PAS1_level;
-		direction_qem = (float) QEM[old_state * 4 + new_state];
-		old_state = new_state;
+			// Any quadrature edge means the pedals are moving — reset inactivity.
+			// Only accumulate when the state is truly unchanged (pedals stopped).
+			if (new_state != old_state) {
+				inactivity_time = 0.0;
+			} else {
+				inactivity_time += 1.0 / (float) config.update_rate_hz;
+			}
 
-		// Require several quadrature events in the right direction to prevent vibrations from
-		// engging PAS
-		int8_t direction = (direction_conf * direction_qem);
+			// Save pre-update state before committing, so the state-3 branch can
+			// require a real edge (new != prev) rather than a frozen state-3.
+			uint8_t prev_state = old_state;
+			old_state = new_state;
 
-		switch (direction) {
-		case 1:
-			correct_direction_counter++;
-			break;
-		case -1:
-			correct_direction_counter = 0;
-			break;
+			// Require several quadrature events in the right direction to prevent vibrations from
+			// engging PAS
+			int8_t direction = (direction_conf * direction_qem);
+
+			switch (direction) {
+			case 1:
+				correct_direction_counter++;
+				break;
+			case -1:
+				correct_direction_counter = 0;
+				break;
+			}
+
+			timestamp = (float) chVTGetSystemTimeX() / (float) CH_CFG_ST_FREQUENCY;
+
+			// sensors are poorly placed, so use only one rising edge as reference.
+			// Require a real edge (new_state != prev_state) to prevent phantom RPM
+			// when pedals stop with pins frozen at state 3 (or state 1 if PAS2 absent).
+			// min_pedal_period rejects spurious fast glitches; no counter needed.
+			// State 1: single-channel fallback — only when PAS2 has never been seen high.
+			if (((new_state == 3) && (new_state != prev_state)) ||
+				((new_state == 1) && (new_state != prev_state) && !pas2_ever_seen)) {
+				period = (timestamp - old_timestamp) * (float) config.magnets;
+				old_timestamp = timestamp;
+
+				UTILS_LP_FAST(period_filtered, period, 1.0);
+
+				if (period_filtered < min_pedal_period) { //can't be that short, abort
+					return;
+				}
+				pedal_rpm = 60.0 / period_filtered;
+				// Direction detection via QEM is unreliable without confirmed wiring orientation.
+				// pedal_rpm is kept positive; backward pedaling is handled by inactivity timeout.
+				correct_direction_counter = 0;
+			} else {
+				// No reference edge yet this revolution; check for true inactivity.
+				if (inactivity_time > max_pulse_period) {
+					pedal_rpm = 0.0;
+					torque_cumulated = torque_cumulated * 0.75;
+				}
+			}
 		}
-
-		timestamp = (float) chVTGetSystemTimeX() / (float) CH_CFG_ST_FREQUENCY;
-
-		// sensors are poorly placed, so use only one rising edge as reference
-		if ((new_state == 3) && (correct_direction_counter >= 4)) {
-			period = (timestamp - old_timestamp) * (float) config.magnets;
-			old_timestamp = timestamp;
-
-			UTILS_LP_FAST(period_filtered, period, 1.0);
-
-			if (period_filtered < min_pedal_period) { //can't be that short, abort
-				return;
+#else
+		{
+			timestamp = (float) chVTGetSystemTimeX() / (float) CH_CFG_ST_FREQUENCY;
+			PAS1_level = palReadPad(HW_PAS1_PORT, HW_PAS1_PIN);
+			if(PAS1_level!=old_state&&(timestamp-old_timestamp)>0.02){ //search for PAS event with 20ms debounce, detects both edges
+				period = (timestamp - old_timestamp) * (float) config.magnets;
+				old_timestamp = timestamp;
+				pedal_rpm = 60.0 / period;
+				// avarage over half crank revolution
+				torque_cumulated -= torque_cumulated / ((float)config.magnets / 2.0);
+				torque_cumulated += app_adc_get_decoded_level2();
+				old_state=PAS1_level;
 			}
-			pedal_rpm = 60.0 / period_filtered;
-			pedal_rpm *= (direction_conf * (float) direction_qem);
-			inactivity_time = 0.0;
-			correct_direction_counter = 0;
-		} else {
-			inactivity_time += 1.0 / (float) config.update_rate_hz;
-
-			//if no pedal activity, set RPM as zero
-			if (inactivity_time > max_pulse_period) {
-				pedal_rpm = 0.0;
+			else if((timestamp-old_timestamp)>0.2){ //PAS timeout after 0.2 seconds
+				pedal_rpm = 0;
+				torque_cumulated=torque_cumulated*0.75; //ramp down averaged torque
 			}
-			break;
+		}
 #endif
-			case PAS_SENSOR_TYPE_QUADRATURE:
-				timestamp = (float) chVTGetSystemTimeX() / (float) CH_CFG_ST_FREQUENCY;
-				PAS1_level = palReadPad(HW_PAS1_PORT, HW_PAS1_PIN);
-				if(PAS1_level!=old_state&&(timestamp-old_timestamp)>0.02){ //search for PAS event with 20ms debounce, detects both edges
-					period = (timestamp - old_timestamp) * (float) config.magnets;
-					old_timestamp = timestamp;
-					pedal_rpm = 60.0 / period;
-					// avarage over half crank revolution
-					torque_cumulated-=torque_cumulated/(float) config.magnets/2.0;
-					torque_cumulated+=app_adc_get_decoded_level2();
-					old_state=PAS1_level;
-				}
-				else if((timestamp-old_timestamp)>0.2){ //PAS timeout after 0.2 seconds
-					pedal_rpm = 0;
-					torque_cumulated=torque_cumulated*0.75; //ramp down averaged torque
-				}
-			break;
-			default:
-			break;
-		}
-
-
+	}
 #endif
 }
 
@@ -283,13 +305,51 @@ if(config.sensor_type == PAS_SENSOR_TYPE_QUADRATURE){
 					}
 				}
 				break;
-			case PAS_CTRL_TYPE_TORQUE:
+			case PAS_CTRL_TYPE_TORQUE: {
+				// Torque sensor drives output magnitude; cadence is a ramp gate.
+				// cadence_factor ramps 0→1 from 0 RPM up to pedal_rpm_start (the
+				// minimum cadence config value). Above pedal_rpm_start, cadence_factor
+				// is 1.0 and torque alone sets output. This avoids the tiny-output
+				// problem of multiplying two small fractions when pedal_rpm_end is
+				// set to a high value (e.g. 100 RPM) intended for cadence-only mode.
+				//
+				// torque_filtered smooths the raw ADC reading to prevent the
+				// per-crank sinusoidal torque waveform from directly pulsing output.
+				// At 500 Hz update rate, alpha=0.008 → ~250 ms time constant.
+				static float torque_filtered = 0.0f;
+				float raw_torque = app_adc_get_decoded_level2();
+				
+				// HARD SAFETY TIMEOUT: If no pedal movement for 300ms, force output to zero.
+				// This overrides the 1.2s default timeout to prevent dangerous run-on.
+				static float ms_since_pedal_move = 0.0;
+				if (pedal_rpm > 0.001f) {
+					ms_since_pedal_move = 0.0;
+				} else {
+					ms_since_pedal_move += (1000.0 * (float)sleep_time) / (float)CH_CFG_ST_FREQUENCY;
+				}
 
-				//torque_cumulated = 1;
-				riders_effort = torque_cumulated/(float) config.magnets/2.0* pedal_rpm;
-				output = riders_effort * config.current_scaling * sub_scaling;
-				utils_truncate_number(&output, 0.0,config.current_scaling * sub_scaling);
+				if (pedal_rpm > 0.0 && ms_since_pedal_move < 300.0) {
+					// Asymmetric filter: slow attack (smooth onset vibration), fast decay
+					// (instant cutoff when torque is removed while still pedaling).
+					float alpha = (raw_torque >= torque_filtered) ? 0.008f : 0.1f;
+					UTILS_LP_FAST(torque_filtered, raw_torque, alpha);
+					float cadence_factor;
+					if (config.pedal_rpm_start > 0.5f) {
+						cadence_factor = utils_map(pedal_rpm, 0.0f, config.pedal_rpm_start, 0.0f, 1.0f);
+						utils_truncate_number(&cadence_factor, 0.0f, 1.0f);
+					} else {
+						cadence_factor = 1.0f; // pedal_rpm_start not configured, full gate above 0
+					}
+					output = torque_filtered * cadence_factor
+							* config.current_scaling * sub_scaling;
+					utils_truncate_number(&output, 0.0f, config.current_scaling * sub_scaling);
+				} else {
+					// Drain filter when pedals stop or timeout occurs so it doesn't hold stale torque.
+					UTILS_LP_FAST(torque_filtered, 0.0f, 0.05f);
+					output = 0.0;
+				}
 				break;
+				}
 
 #ifdef HW_HAS_PAS_TORQUE_SENSOR
 			case PAS_CTRL_TYPE_TORQUE:
@@ -330,19 +390,22 @@ if(config.sensor_type == PAS_SENSOR_TYPE_QUADRATURE){
 				break;
 		}
 
-		// Apply ramping
+		// Apply ramping — but flush immediately when pedals stop to avoid coasting delay.
 		static systime_t last_time = 0;
 		static float output_ramp = 0.0;
-		float ramp_time = fabsf(output) > fabsf(output_ramp) ? config.ramp_time_pos : config.ramp_time_neg;
-
-		if (ramp_time > 0.01) {
-			const float ramp_step = (float)ST2MS(chVTTimeElapsedSinceX(last_time)) / (ramp_time * 1000.0);
-			utils_step_towards(&output_ramp, output, ramp_step);
-			utils_truncate_number(&output_ramp, 0.0, config.current_scaling * sub_scaling);
-
-			last_time = chVTGetSystemTimeX();
-			output = output_ramp;
+		if (output < 0.001f) {
+			// Pedals stopped: cut ramp instantly, no gradual coast.
+			output_ramp = 0.0;
+		} else {
+			float ramp_time = fabsf(output) > fabsf(output_ramp) ? config.ramp_time_pos : config.ramp_time_neg;
+			if (ramp_time > 0.01) {
+				const float ramp_step = (float)ST2MS(chVTTimeElapsedSinceX(last_time)) / (ramp_time * 1000.0);
+				utils_step_towards(&output_ramp, output, ramp_step);
+				utils_truncate_number(&output_ramp, 0.0, config.current_scaling * sub_scaling);
+				output = output_ramp;
+			}
 		}
+		last_time = chVTGetSystemTimeX();
 
 		if (output < 0.001) {
 			ms_without_power += (1000.0 * (float)sleep_time) / (float)CH_CFG_ST_FREQUENCY;

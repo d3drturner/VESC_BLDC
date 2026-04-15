@@ -32,6 +32,12 @@ include $(ROOT_DIR)/make/$(OSFAMILY).mk
 # include the tools makefile
 include $(ROOT_DIR)/make/tools.mk
 
+# OpenOCD scripts directory (override in environment if needed)
+OPENOCD_SCRIPTS ?= C:/ST/STM32CubeIDE_2.0.0/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.debug.openocd_2.3.200.202510310951/resources/openocd/st_scripts
+
+# STM32CubeProgrammer CLI (used for flashing on Windows)
+STM32_PROGRAMMER_CLI ?= C:/ST/STM32CubeIDE_2.0.0/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.win32_2.2.300.202508131133/tools/bin/STM32_Programmer_CLI.exe
+
 # Clean out undesirable variables from the environment and command-line
 # to remove the chance that they will cause problems with our build
 define SANITIZE_VAR
@@ -163,7 +169,7 @@ fw_$(1)_flash: fw_$(1)_vescfw fw_$(1)_flash_only
 $(1)_flash_only: fw_$(1)_flash_only
 fw_$(1)_flash_only:
 	@echo "********* PROGRAM: $(1) **********"
-	$(V1) openocd -f board/stm32f4discovery.cfg -c "reset_config trst_only combined" -c "program $(2)/$(3).elf verify reset exit"
+	$(V1) $(if $(filter windows,$(OSFAMILY)),"$(STM32_PROGRAMMER_CLI)" -c port=SWD -w "$(2)/$(3).hex" -v -s,openocd -s "$(OPENOCD_SCRIPTS)" -f interface/stlink.cfg -f target/stm32f4x.cfg -c "reset_config trst_only combined" -c "program $(2)/$(3).elf verify reset exit")
 
 .PHONY: $(1)_clean
 $(1)_clean: fw_$(1)_clean

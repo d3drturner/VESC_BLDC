@@ -23,5 +23,6 @@
 #include "stdint.h"
 
 void luna_display_serial_start(int8_t initial_level);
+bool luna_display_is_light_on(void);
 
 #endif /* APP_LUNA_DISPLAY_SERIAL_H_ */

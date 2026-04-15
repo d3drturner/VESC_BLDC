@@ -8,7 +8,7 @@
 #include <stdbool.h>
 
 // Constants
-#define MCCONF_SIGNATURE		1065524471
+#define MCCONF_SIGNATURE		788332866 // 788332866 comes from master not sure where this number came from 3644254386  this one came from cekoke 1065524471
 #define APPCONF_SIGNATURE		2099347128
 
 // Functions
